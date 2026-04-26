@@ -805,6 +805,7 @@ let history = {}; // { "YYYY-MM-DD": { blocks, intention, pct } }
 let notes = [];   // [{ id, type, title, body, createdAt }]
 
 let isFirebaseMode = false;
+let isSyncing = false;
 let saveTimeout = null;
 let firebaseUnsubscribe = null;
 let localWriteTs = 0; // timestamp da ultima escrita LOCAL no Firebase
@@ -837,17 +838,6 @@ function formatDateBR(dateStr) {
 function capitalizeFirst(s){ return s.charAt(0).toUpperCase()+s.slice(1); }
 function genId(p){ return `${p}_${Date.now()}_${Math.random().toString(36).slice(2,7)}`; }
 
-// Sanitização básica contra XSS — escapa HTML em strings de usuário
-function esc(str){
-  if(!str) return '';
-  return String(str)
-    .replace(/&/g,'&amp;')
-    .replace(/</g,'&lt;')
-    .replace(/>/g,'&gt;')
-    .replace(/"/g,'&quot;')
-    .replace(/'/g,'&#39;');
-}
-
 // ================================================================
 // FIREBASE PATHS
 // ================================================================
@@ -860,7 +850,7 @@ function stateForPersistence() {
   return {
     blocks: state.blocks.map(b=>({id:b.id,title:b.title,tag:b.tag,anchor:b.anchor,iconBg:b.iconBg,iconColor:b.iconColor,description:b.description,tasks:b.tasks,note:b.note,completed:b.completed,open:b.open})),
     intention: state.intention, lastDate: state.lastDate, minDay: state.minDay,
-    updatedAt: Date.now() // versão: device com timestamp maior venceu por último
+    updatedAt: Date.now() // versão: permite resolver conflito entre dispositivos
   };
 }
 
@@ -900,27 +890,16 @@ function initFirebase() {
 
   // Listener do estado diário
   firebaseUnsubscribe = onValue(ref(db, FB_PATH_STATE), snap => {
-    // Ignora se este dispositivo acabou de escrever (evita eco).
+    // Ignora apenas se este dispositivo acabou de escrever (evita loop).
+    // NAO ignora por isSyncing — isso bloqueava updates vindos de outros dispositivos.
     if(Date.now()-localWriteTs < 300) return;
     const data = snap.val();
     if(!data){ doFirebaseSave(); return; }
-
-    // Resolução de conflito por versão:
-    // Se o remote tem updatedAt mais novo que o nosso último save, ele vence.
-    // Se o nosso localWriteTs é mais recente que o remote, ignoramos (nosso save está vindo).
-    const remoteTs = data.updatedAt || 0;
-    if(remoteTs > 0 && localWriteTs > 0 && localWriteTs > remoteTs) {
-      // Nosso save é mais recente — o Firebase ainda não refletiu nossa última escrita.
-      // Ignora este evento, o próximo evento já terá nosso dado.
-      return;
-    }
-
     if(data.lastDate !== getSalvadorDate()){
       mergeState(data);
       syncTemplatesToCurrentBlocks();
       saveHistoryEntry();
       resetDayFromTemplates();
-      localWriteTs = Date.now(); // evita loop: este save foi iniciado por nós
       doFirebaseSave();
       renderAll();
     } else {
@@ -937,25 +916,36 @@ function mergeState(remote) {
   state.lastDate  = remote.lastDate||getSalvadorDate();
   state.minDay    = remote.minDay||false;
 
-  // Remote é a fonte de verdade ABSOLUTA para estrutura:
-  // quais blocos existem, quais tarefas existem, done, completed.
-  // Deleções feitas em qualquer dispositivo propagam corretamente.
-  // Preservamos apenas open (estado de UI) do local para não fechar blocos abertos.
   const localMap = {};
   state.blocks.forEach(b=>{ localMap[b.id]=b; });
+  const remoteIds = new Set(remote.blocks.map(b=>b.id));
 
-  state.blocks = remote.blocks.map(rb=>{
+  const merged = remote.blocks.map(rb=>{
     const local = localMap[rb.id];
+    if(!local) return { ...rb, iconBg:rb.iconBg||"#F5F5F5", iconColor:rb.iconColor||"#6B6B6B" };
+
+    const localTaskMap = {};
+    (local.tasks||[]).forEach(t=>{ localTaskMap[t.id]=t; });
+    const remoteTaskIds = new Set((rb.tasks||[]).map(t=>t.id));
+
+    // Remote e a fonte de verdade para done/label.
+    // Tasks que so existem no local (adicionadas neste dispositivo
+    // e ainda nao sincronizadas) sao preservadas ao final.
+    const remoteTasks = (rb.tasks||[]).map(rt=>({ ...rt }));
+    const localOnlyTasks = (local.tasks||[]).filter(t=>!remoteTaskIds.has(t.id));
+
     return {
-      ...rb,
-      // Preserva estado de abertura do painel (UX local, não afeta dados)
-      open: local ? local.open : (rb.open||false),
-      iconBg:    rb.iconBg    || "#F5F5F5",
-      iconColor: rb.iconColor || "#6B6B6B"
+      ...local, ...rb,
+      tasks: [...remoteTasks, ...localOnlyTasks],
+      note: rb.note || local.note || "",
+      completed: rb.completed,
+      iconBg: rb.iconBg||"#F5F5F5",
+      iconColor: rb.iconColor||"#6B6B6B"
     };
   });
-  // IMPORTANTE: NÃO adicionar localOnly blocks — se um bloco não está no remote,
-  // foi deletado por outro dispositivo e deve sumir aqui também.
+
+  const localOnly = state.blocks.filter(b=>!remoteIds.has(b.id));
+  state.blocks = [...merged, ...localOnly];
 }
 
 function doFirebaseSave() {
@@ -992,7 +982,7 @@ function saveToFirebase() {
   if(!isFirebaseMode||!window.__firebaseReady||!window.__firebaseUID) return;
   if(saveTimeout) clearTimeout(saveTimeout);
   updateSyncBadge('syncing');
-  saveTimeout = setTimeout(()=>{ doFirebaseSave(); }, 300);
+  saveTimeout = setTimeout(()=>{ doFirebaseSave(); }, 150);
 }
 
 // ================================================================
@@ -1129,7 +1119,7 @@ function resetDay(manual) {
 }
 
 function checkMidnightReset() {
-  if(isResettingDay) return; // proteção contra chamadas simultâneas do setInterval
+  if(isResettingDay) return; // proteção contra setInterval chamando 2x
   const today = getSalvadorDate();
   if(state.lastDate && state.lastDate !== today){
     isResettingDay = true;
@@ -1219,17 +1209,17 @@ function createBlockEl(block) {
       </div>
       <div class="block-icon-wrap" style="background:${block.iconBg};color:${block.iconColor}">${icon}</div>
       <div class="block-header-info">
-        <div class="block-header-title">${esc(block.title)}</div>
+        <div class="block-header-title">${block.title}</div>
         <div class="block-header-meta">
-          <span class="block-header-tag">${esc(block.tag)}</span>
+          <span class="block-header-tag">${block.tag}</span>
           <span class="block-task-count">${done}/${total}</span>
         </div>
       </div>
       <div class="block-header-right">
-        <button class="block-edit-btn" data-action="edit" title="Editar bloco" aria-label="Editar ${esc(block.title)}">
+        <button class="block-edit-btn" data-action="edit" title="Editar bloco" aria-label="Editar ${block.title}">
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 12l2-2 6-6-2-2-6 6-2 2z"/><path d="M9 3l2 2"/></svg>
         </button>
-        <button class="block-edit-btn" data-action="delete" title="Excluir bloco" aria-label="Excluir ${esc(block.title)}" style="color:var(--danger)">
+        <button class="block-edit-btn" data-action="delete" title="Excluir bloco" aria-label="Excluir ${block.title}" style="color:var(--danger)">
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
         </button>
         <button class="block-complete-btn${block.completed?' done':''}" aria-label="${block.completed?'Desmarcar':'Marcar'} ${block.title}">
@@ -1242,7 +1232,7 @@ function createBlockEl(block) {
     </div>
     <div class="block-body${block.open?' open':''}" id="body-${block.id}">
       <div class="block-body-overflow"><div class="block-body-inner">
-        <p class="block-description">${esc(block.description)}</p>
+        <p class="block-description">${block.description}</p>
         <div class="tasks-list" id="tasks-${block.id}">
           ${block.tasks.map(t=>renderTaskHTML(block.id,t)).join('')}
         </div>
@@ -1292,7 +1282,7 @@ function createBlockEl(block) {
 function renderTaskHTML(blockId,task){
   return `<div class="task-item${task.done?' done':''}" data-task-id="${task.id}" role="listitem" tabindex="0">
     <div class="task-check"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6l3 3 5-5"/></svg></div>
-    <span class="task-label">${esc(task.label)}</span>
+    <span class="task-label">${task.label}</span>
     <button class="task-delete-btn" data-task-id="${task.id}" aria-label="Remover tarefa">
       <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>
     </button>
@@ -1342,7 +1332,11 @@ function deleteTask(blockId,taskId){
   refreshBlockTasks(b); lastPct=-1; updateProgress();
 }
 function addTask(blockId){
-  const input=document.getElementById(`addInput-${blockId}`); if(!input) return;
+  // Usa attribute selector em vez de getElementById para evitar problemas
+  // com IDs que contêm underscores/números em querySelector interno do browser
+  const card=document.querySelector(`[data-id="${blockId}"]`);
+  const input=card ? card.querySelector('.add-task-input') : null;
+  if(!input) return;
   const label=input.value.trim(); if(!label){input.focus();return;}
   const b=state.blocks.find(x=>x.id===blockId); if(!b) return;
   const newTask={id:genId('t'),label,done:false};
@@ -1351,9 +1345,9 @@ function addTask(blockId){
   const tidx=templates.findIndex(t=>t.id===blockId);
   if(tidx>-1) templates[tidx].tasks=b.tasks.map(t=>({id:t.id,label:t.label}));
   saveState(); saveTemplatesToFirebase();
-  const c=document.querySelector(`[data-id="${blockId}"] .tasks-list`);
+  const c=card ? card.querySelector('.tasks-list') : null;
   if(c){ const div=document.createElement('div'); div.innerHTML=renderTaskHTML(blockId,newTask); const item=div.firstElementChild; item.classList.add('task-new'); c.appendChild(item); }
-  const ce=document.querySelector(`[data-id="${blockId}"] .block-task-count`);
+  const ce=card ? card.querySelector('.block-task-count') : null;
   if(ce){ const dn=b.tasks.filter(t=>t.done).length; ce.textContent=`${dn}/${b.tasks.length}`; }
   lastPct=-1; updateProgress(); input.focus();
 }
@@ -1369,7 +1363,7 @@ function openEditBlock(blockId) {
   const b = state.blocks.find(x=>x.id===blockId); if(!b) return;
   editingBlockId = blockId;
   editBlockTempTasks = b.tasks.map(t=>({...t}));
-  document.getElementById('editBlockTitle').textContent = 'Editar: '+b.title; // textContent já é seguro
+  document.getElementById('editBlockTitle').textContent = 'Editar: '+b.title;
   document.getElementById('editBlockName').value = b.title;
   document.getElementById('editBlockTag').value = b.tag;
   document.getElementById('editBlockDesc').value = b.description;
@@ -1382,7 +1376,7 @@ function renderEditBlockTasks() {
   const c = document.getElementById('editBlockTasks'); if(!c) return;
   c.innerHTML = editBlockTempTasks.map((t,i)=>`
     <div class="edit-task-row">
-      <span class="edit-task-label">${esc(t.label)}</span>
+      <span class="edit-task-label">${t.label}</span>
       <button class="edit-task-del" data-idx="${i}">
         <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>
       </button>
@@ -1413,11 +1407,16 @@ document.getElementById('editBlockSave').addEventListener('click',()=>{
   // Merge tasks: keep done state, add new, remove deleted
   const oldMap = {}; b.tasks.forEach(t=>{oldMap[t.id]=t;});
   b.tasks = editBlockTempTasks.map(t=>({ ...t, done: oldMap[t.id]?.done||false }));
-  // Update template
+  // Update template — cria entrada se não existir (blocos novos)
   const tidx = templates.findIndex(x=>x.id===editingBlockId);
-  if(tidx>-1){
-    templates[tidx]={...templates[tidx],title:b.title,tag:b.tag,description:b.description,anchor:b.anchor,tasks:editBlockTempTasks.map(t=>({id:t.id,label:t.label}))};
-  }
+  const tplData = {
+    id: editingBlockId, title: b.title, tag: b.tag,
+    description: b.description, anchor: b.anchor,
+    iconBg: b.iconBg||'#F5F5F5', iconColor: b.iconColor||'#6B6B6B',
+    tasks: editBlockTempTasks.map(t=>({id:t.id,label:t.label}))
+  };
+  if(tidx>-1){ templates[tidx] = {...templates[tidx], ...tplData}; }
+  else { templates.push(tplData); } // bloco novo ainda não estava no template
   saveState(); saveTemplatesToFirebase();
   closeOverlay('editBlockOverlay');
   renderBlocks(); showToast('Bloco atualizado e salvo no template!');
@@ -1477,7 +1476,7 @@ function setupDragDrop(el,blockId){
       const si=state.blocks.findIndex(b=>b.id===dragSrcId), di=state.blocks.findIndex(b=>b.id===blockId);
       if(si>-1&&di>-1){
         const[m]=state.blocks.splice(si,1); state.blocks.splice(di,0,m);
-        // Sincroniza ordem no template
+        // Sincroniza ordem no template para persistir após reset
         const srcT=templates.findIndex(t=>t.id===dragSrcId), dstT=templates.findIndex(t=>t.id===blockId);
         if(srcT>-1&&dstT>-1){ const[mt]=templates.splice(srcT,1); templates.splice(dstT,0,mt); saveTemplatesToFirebase(); }
         saveState(); renderBlocks();
@@ -1523,7 +1522,7 @@ function setupTouchDrag(el,blockId){
       const si=state.blocks.findIndex(b=>b.id===touchDragId), di=state.blocks.findIndex(b=>b.id===target.dataset.id);
       if(si>-1&&di>-1){
         const[m]=state.blocks.splice(si,1); state.blocks.splice(di,0,m);
-        // Sincroniza ordem no template
+        // Sincroniza ordem no template para persistir após reset
         const srcT=templates.findIndex(t=>t.id===touchDragId), dstT=templates.findIndex(t=>t.id===target.dataset.id);
         if(srcT>-1&&dstT>-1){ const[mt]=templates.splice(srcT,1); templates.splice(dstT,0,mt); saveTemplatesToFirebase(); }
         saveState();
@@ -1559,7 +1558,7 @@ function renderHistory() {
       <div class="history-day-header" tabindex="0">
         <div class="history-day-meta">
           <div class="history-day-date">${capitalizeFirst(formatDateBR(date))}</div>
-          ${entry.intention?`<div class="history-day-intention">"${esc(entry.intention)}"</div>`:''}
+          ${entry.intention?`<div class="history-day-intention">"${entry.intention}"</div>`:''}
         </div>
         <div class="history-day-pct${pct===100?' full':''}">${pct}%</div>
         <div class="history-day-chevron"><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5l4 4 4-4"/></svg></div>
@@ -1572,10 +1571,10 @@ function renderHistory() {
                 <div class="history-block-done ${b.completed?'yes':'no'}">
                   <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6l3 3 5-5"/></svg>
                 </div>
-                <div class="history-block-name">${esc(b.title)}</div>
+                <div class="history-block-name">${b.title}</div>
                 <div class="history-block-tasks">${b.done}/${b.total}</div>
               </div>
-              ${b.note?`<div class="history-note-row"><div class="history-note-label">Nota</div><div class="history-note-text">${esc(b.note)}</div></div>`:''}
+              ${b.note?`<div class="history-note-row"><div class="history-note-label">Nota</div><div class="history-note-text">${b.note}</div></div>`:''}
             `).join('')}
           </div>
         </div></div>
@@ -1795,8 +1794,8 @@ function renderNotes() {
       <div class="note-card-header">
         <div class="note-card-type ${note.type}"></div>
         <div class="note-card-content">
-          <div class="note-card-title">${esc(note.title)}</div>
-          ${note.body?`<div class="note-card-body">${esc(note.body)}</div>`:''}
+          <div class="note-card-title">${note.title}</div>
+          ${note.body?`<div class="note-card-body">${note.body}</div>`:''}
           <div class="note-card-meta">
             <span style="background:var(--surface-alt);padding:2px 7px;border-radius:99px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;border:1px solid var(--border)">${typeLabel}</span>
             <span>${date}</span>
@@ -1934,23 +1933,14 @@ document.addEventListener('visibilitychange',()=>{
     checkMidnightReset();
     const el=document.getElementById('dateLabelHeader'); if(el) el.textContent=capitalizeFirst(getHeaderDate());
     if(isFirebaseMode&&window.__firebaseReady&&window.__firebaseUID&&window.__firebaseGet){
-      // Aguarda 400ms para dar tempo ao listener onValue reconectar sozinho.
-      // Se o listener já reconectou, o get é redundante e pode causar conflito.
-      // Só executa o get se localWriteTs for antigo (ou seja, o listener não disparou recentemente).
-      setTimeout(()=>{
-        if(Date.now()-localWriteTs < 1000) return; // listener reconectou, não precisa do get
-        const db=window.__firebaseDB, ref=window.__firebaseRef;
-        window.__firebaseGet(ref(db,FB_PATH_STATE)).then(snap=>{
-          const data=snap.val(); if(!data) return;
-          // Respeita versionamento: só aplica se remote é mais novo
-          const remoteTs = data.updatedAt||0;
-          if(remoteTs>0 && localWriteTs>0 && localWriteTs>remoteTs) return;
-          if(data.lastDate!==getSalvadorDate()){
-            syncTemplatesToCurrentBlocks(); saveHistoryEntry();
-            resetDayFromTemplates(); saveState(); renderAll();
-          } else { mergeState(data); saveToLocal(); renderAll(); }
-        }).catch(()=>{});
-      }, 400);
+      const db=window.__firebaseDB, ref=window.__firebaseRef;
+      window.__firebaseGet(ref(db,FB_PATH_STATE)).then(snap=>{
+        const data=snap.val(); if(!data) return;
+        if(data.lastDate!==getSalvadorDate()){
+          syncTemplatesToCurrentBlocks(); saveHistoryEntry();
+          resetDayFromTemplates(); saveState(); renderAll();
+        } else { mergeState(data); saveToLocal(); renderAll(); }
+      }).catch(()=>{});
     }
   }
 });
@@ -1980,9 +1970,7 @@ function initApp() {
 
   // Service Worker
   if('serviceWorker' in navigator){
-    // Service Worker: cacheia apenas assets externos (fonts, Firebase).
-    // O HTML principal NUNCA é cacheado para garantir que atualizações chegam.
-    const swCode=`const CACHE='rotina-v4';
+    const swCode=`const CACHE='rotina-v5';
 self.addEventListener('install',e=>{self.skipWaiting();});
 self.addEventListener('activate',e=>{
   e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==CACHE).map(x=>caches.delete(x)))));
@@ -1990,20 +1978,15 @@ self.addEventListener('activate',e=>{
 });
 self.addEventListener('fetch',e=>{
   const url=e.request.url;
-  // Nunca cacheia o próprio HTML — sempre busca da rede
   if(e.request.mode==='navigate'||url.includes('.html')){
     e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));
     return;
   }
-  // Firebase e Google Fonts: network first, fallback cache
   if(url.includes('firebasejs')||url.includes('googleapis')||url.includes('gstatic')){
     e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));
     return;
   }
-  // Outros assets: cache first
-  e.respondWith(caches.open(CACHE).then(c=>
-    fetch(e.request).then(r=>{c.put(e.request,r.clone());return r;}).catch(()=>caches.match(e.request))
-  ));
+  e.respondWith(caches.open(CACHE).then(c=>fetch(e.request).then(r=>{c.put(e.request,r.clone());return r;}).catch(()=>caches.match(e.request))));
 });`;
     navigator.serviceWorker.register(URL.createObjectURL(new Blob([swCode],{type:'application/javascript'}))).catch(()=>{});
   }
