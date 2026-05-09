@@ -927,24 +927,31 @@ function mergeState(remote) {
     const local = localMap[rb.id];
     if(!local) return { ...rb, iconBg:rb.iconBg||"#F5F5F5", iconColor:rb.iconColor||"#6B6B6B" };
 
-    const localTaskMap = {};
-    (local.tasks||[]).forEach(t=>{ localTaskMap[t.id]=t; });
+    // Remote é sempre fonte de verdade para tasks.
+    // Tasks "local-only" só são preservadas se foram adicionadas DEPOIS do último save
+    // remoto confirmado — ou seja, nunca chegaram ao Firebase ainda.
+    // Isso evita que tasks deletadas reapareçam após sync (elas foram removidas no
+    // remote, portanto não devem voltar do local).
     const remoteTaskIds = new Set((rb.tasks||[]).map(t=>t.id));
-
-    // Remote e a fonte de verdade para done/label.
-    // Tasks que so existem no local (adicionadas neste dispositivo
-    // e ainda nao sincronizadas) sao preservadas na posição original.
-    // Bug #2 fix: em vez de appendar local-only tasks sempre no fim,
-    // intercalamos pela posição que ocupavam no array local original.
     const remoteTasks = (rb.tasks||[]).map(rt=>({ ...rt }));
-    const localOnlyTasks = (local.tasks||[]).filter(t=>!remoteTaskIds.has(t.id));
 
-    // Reconstroi a lista mesclando pela posição relativa no local
+    // Só preserva tasks locais que o remote nunca conheceu E que foram criadas
+    // depois do último write confirmado no Firebase (localWriteTs).
+    // Se localWriteTs===0 (offline puro), preserva todas as locais não remotas.
+    const localOnlyTasks = (local.tasks||[]).filter(t=>{
+      if(remoteTaskIds.has(t.id)) return false; // já está no remote, não duplicar
+      // Só preserva se foi criada depois do último save confirmado
+      // (id contém timestamp: "t_<timestamp>_<random>")
+      if(localWriteTs === 0) return true;
+      const idTs = parseInt((t.id||'').split('_')[1]||'0', 10);
+      return idTs > localWriteTs;
+    });
+
+    // Insere local-only tasks na posição relativa original
     const localOrder = (local.tasks||[]).map(t=>t.id);
     const mergedTasks = [...remoteTasks];
     localOnlyTasks.forEach(lt=>{
       const pos = localOrder.indexOf(lt.id);
-      // Insere na posição relativa mais próxima possível
       const insertAt = Math.min(pos, mergedTasks.length);
       mergedTasks.splice(insertAt, 0, lt);
     });
@@ -1032,7 +1039,16 @@ function loadFromLocal() {
       syncTemplatesToCurrentBlocks();
       saveHistoryEntry();
       resetDayFromTemplates();
-    } else { mergeState(saved); }
+    } else {
+      // Mesmo dia: substitui diretamente sem mesclar.
+      // mergeState() preserva tasks que existem só no state atual mas não no saved —
+      // isso fazia tarefas deletadas reaparecerem após refresh, porque state começa
+      // com makeFreshBlocks(DEFAULT_BLOCKS_TEMPLATE) que tem todas as tasks originais.
+      state.blocks    = saved.blocks    || state.blocks;
+      state.intention = saved.intention || "";
+      state.lastDate  = saved.lastDate  || getSalvadorDate();
+      state.minDay    = saved.minDay    || false;
+    }
   } catch{ state.lastDate=getSalvadorDate(); }
 }
 
