@@ -866,12 +866,14 @@ function initFirebase() {
 
   const db=window.__firebaseDB, ref=window.__firebaseRef, onValue=window.__firebaseOnValue, set=window.__firebaseSet;
 
+  // Bug #14 fix: Firebase pode retornar objeto em vez de array quando índices estão faltando
+  function toArray(data){ if(!data) return []; if(Array.isArray(data)) return data; return Object.values(data); }
+
   // Carrega templates
   window.__firebaseGet(ref(db, FB_PATH_TEMPLATES)).then(snap=>{
     const data = snap.val();
-    if(data && Array.isArray(data)) {
-      templates = data;
-    }
+    const arr = toArray(data);
+    if(arr.length) templates = arr;
   }).catch(()=>{});
 
   // Carrega histórico
@@ -884,7 +886,8 @@ function initFirebase() {
   // Carrega notas
   window.__firebaseGet(ref(db, FB_PATH_NOTES)).then(snap=>{
     const data = snap.val();
-    if(data && Array.isArray(data)) notes = data;
+    const arr = toArray(data);
+    if(arr.length) notes = arr;
     renderNotes();
   }).catch(()=>{});
 
@@ -895,7 +898,7 @@ function initFirebase() {
     if(Date.now()-localWriteTs < 300) return;
     const data = snap.val();
     if(!data){ doFirebaseSave(); return; }
-    if(data.lastDate !== getSalvadorDate()){
+    if(data.lastDate !== getSalvadorDate() && !isResettingDay){
       mergeState(data);
       syncTemplatesToCurrentBlocks();
       saveHistoryEntry();
@@ -930,13 +933,25 @@ function mergeState(remote) {
 
     // Remote e a fonte de verdade para done/label.
     // Tasks que so existem no local (adicionadas neste dispositivo
-    // e ainda nao sincronizadas) sao preservadas ao final.
+    // e ainda nao sincronizadas) sao preservadas na posição original.
+    // Bug #2 fix: em vez de appendar local-only tasks sempre no fim,
+    // intercalamos pela posição que ocupavam no array local original.
     const remoteTasks = (rb.tasks||[]).map(rt=>({ ...rt }));
     const localOnlyTasks = (local.tasks||[]).filter(t=>!remoteTaskIds.has(t.id));
 
+    // Reconstroi a lista mesclando pela posição relativa no local
+    const localOrder = (local.tasks||[]).map(t=>t.id);
+    const mergedTasks = [...remoteTasks];
+    localOnlyTasks.forEach(lt=>{
+      const pos = localOrder.indexOf(lt.id);
+      // Insere na posição relativa mais próxima possível
+      const insertAt = Math.min(pos, mergedTasks.length);
+      mergedTasks.splice(insertAt, 0, lt);
+    });
+
     return {
       ...local, ...rb,
-      tasks: [...remoteTasks, ...localOnlyTasks],
+      tasks: mergedTasks,
       note: rb.note || local.note || "",
       completed: rb.completed,
       iconBg: rb.iconBg||"#F5F5F5",
@@ -1209,20 +1224,20 @@ function createBlockEl(block) {
       </div>
       <div class="block-icon-wrap" style="background:${block.iconBg};color:${block.iconColor}">${icon}</div>
       <div class="block-header-info">
-        <div class="block-header-title">${block.title}</div>
+        <div class="block-header-title">${escHtml(block.title)}</div>
         <div class="block-header-meta">
-          <span class="block-header-tag">${block.tag}</span>
+          <span class="block-header-tag">${escHtml(block.tag)}</span>
           <span class="block-task-count">${done}/${total}</span>
         </div>
       </div>
       <div class="block-header-right">
-        <button class="block-edit-btn" data-action="edit" title="Editar bloco" aria-label="Editar ${block.title}">
+        <button class="block-edit-btn" data-action="edit" title="Editar bloco" aria-label="Editar ${escHtml(block.title)}">
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 12l2-2 6-6-2-2-6 6-2 2z"/><path d="M9 3l2 2"/></svg>
         </button>
-        <button class="block-edit-btn" data-action="delete" title="Excluir bloco" aria-label="Excluir ${block.title}" style="color:var(--danger)">
+        <button class="block-edit-btn" data-action="delete" title="Excluir bloco" aria-label="Excluir ${escHtml(block.title)}" style="color:var(--danger)">
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
         </button>
-        <button class="block-complete-btn${block.completed?' done':''}" aria-label="${block.completed?'Desmarcar':'Marcar'} ${block.title}">
+        <button class="block-complete-btn${block.completed?' done':''}" aria-label="${block.completed?'Desmarcar':'Marcar'} ${escHtml(block.title)}">
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7l4 4 6-6"/></svg>
         </button>
         <div class="block-chevron${block.open?' open':''}">
@@ -1232,7 +1247,7 @@ function createBlockEl(block) {
     </div>
     <div class="block-body${block.open?' open':''}" id="body-${block.id}">
       <div class="block-body-overflow"><div class="block-body-inner">
-        <p class="block-description">${block.description}</p>
+        <p class="block-description">${escHtml(block.description)}</p>
         <div class="tasks-list" id="tasks-${block.id}">
           ${block.tasks.map(t=>renderTaskHTML(block.id,t)).join('')}
         </div>
@@ -1266,6 +1281,13 @@ function createBlockEl(block) {
     if(del){ e.stopPropagation(); deleteTask(block.id,del.dataset.taskId); return; }
     if(item) toggleTask(block.id,item.dataset.taskId);
   });
+  // Bug #4 fix: suporte a teclado para marcar/desmarcar tarefas (Enter/Espaço)
+  taskList.addEventListener('keydown',e=>{
+    if(e.key==='Enter'||e.key===' '){
+      const item=e.target.closest('.task-item');
+      if(item){ e.preventDefault(); toggleTask(block.id,item.dataset.taskId); }
+    }
+  });
 
   const addInput=card.querySelector('.add-task-input'), addBtn=card.querySelector('.add-task-btn');
   addInput.addEventListener('keydown',e=>{ if(e.key==='Enter'){e.preventDefault();addTask(block.id);} });
@@ -1282,12 +1304,15 @@ function createBlockEl(block) {
 function renderTaskHTML(blockId,task){
   return `<div class="task-item${task.done?' done':''}" data-task-id="${task.id}" role="listitem" tabindex="0">
     <div class="task-check"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6l3 3 5-5"/></svg></div>
-    <span class="task-label">${task.label}</span>
+    <span class="task-label">${escHtml(task.label)}</span>
     <button class="task-delete-btn" data-task-id="${task.id}" aria-label="Remover tarefa">
       <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>
     </button>
   </div>`;
 }
+
+// Bug #6 fix: escapa HTML para evitar XSS em labels e títulos inseridos via innerHTML
+function escHtml(s){ const d=document.createElement('div'); d.textContent=String(s||''); return d.innerHTML; }
 
 // ================================================================
 // BLOCK ACTIONS
@@ -1349,7 +1374,9 @@ function addTask(blockId){
   if(c){ const div=document.createElement('div'); div.innerHTML=renderTaskHTML(blockId,newTask); const item=div.firstElementChild; item.classList.add('task-new'); c.appendChild(item); }
   const ce=card ? card.querySelector('.block-task-count') : null;
   if(ce){ const dn=b.tasks.filter(t=>t.done).length; ce.textContent=`${dn}/${b.tasks.length}`; }
-  lastPct=-1; updateProgress(); input.focus();
+  lastPct=-1; updateProgress();
+  // Bug #1 fix: usa setTimeout para evitar scroll indesejado no iOS causado por foco imediato
+  setTimeout(()=>input.focus(), 0);
 }
 function autoResize(el){ el.style.height='auto'; el.style.height=el.scrollHeight+'px'; }
 
@@ -1376,7 +1403,7 @@ function renderEditBlockTasks() {
   const c = document.getElementById('editBlockTasks'); if(!c) return;
   c.innerHTML = editBlockTempTasks.map((t,i)=>`
     <div class="edit-task-row">
-      <span class="edit-task-label">${t.label}</span>
+      <span class="edit-task-label">${escHtml(t.label)}</span>
       <button class="edit-task-del" data-idx="${i}">
         <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>
       </button>
@@ -1405,8 +1432,10 @@ document.getElementById('editBlockSave').addEventListener('click',()=>{
   b.description = document.getElementById('editBlockDesc').value.trim();
   b.anchor      = document.getElementById('editBlockAnchor').checked;
   // Merge tasks: keep done state, add new, remove deleted
+  // editBlockTempTasks já carrega done:true quando copiado em openEditBlock(),
+  // então priorizamos t.done e só caímos no oldMap para tarefas sem estado definido
   const oldMap = {}; b.tasks.forEach(t=>{oldMap[t.id]=t;});
-  b.tasks = editBlockTempTasks.map(t=>({ ...t, done: oldMap[t.id]?.done||false }));
+  b.tasks = editBlockTempTasks.map(t=>({ ...t, done: t.done !== undefined ? t.done : (oldMap[t.id]?.done||false) }));
   // Update template — cria entrada se não existir (blocos novos)
   const tidx = templates.findIndex(x=>x.id===editingBlockId);
   const tplData = {
@@ -1558,7 +1587,7 @@ function renderHistory() {
       <div class="history-day-header" tabindex="0">
         <div class="history-day-meta">
           <div class="history-day-date">${capitalizeFirst(formatDateBR(date))}</div>
-          ${entry.intention?`<div class="history-day-intention">"${entry.intention}"</div>`:''}
+          ${entry.intention?`<div class="history-day-intention">"${escHtml(entry.intention)}"</div>`:''}
         </div>
         <div class="history-day-pct${pct===100?' full':''}">${pct}%</div>
         <div class="history-day-chevron"><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5l4 4 4-4"/></svg></div>
@@ -1571,10 +1600,10 @@ function renderHistory() {
                 <div class="history-block-done ${b.completed?'yes':'no'}">
                   <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6l3 3 5-5"/></svg>
                 </div>
-                <div class="history-block-name">${b.title}</div>
+                <div class="history-block-name">${escHtml(b.title)}</div>
                 <div class="history-block-tasks">${b.done}/${b.total}</div>
               </div>
-              ${b.note?`<div class="history-note-row"><div class="history-note-label">Nota</div><div class="history-note-text">${b.note}</div></div>`:''}
+              ${b.note?`<div class="history-note-row"><div class="history-note-label">Nota</div><div class="history-note-text">${escHtml(b.note)}</div></div>`:''}
             `).join('')}
           </div>
         </div></div>
@@ -1659,7 +1688,7 @@ function renderStats() {
       if(entry){ cls=entry.pct===100?'done':'partial'; }
       if(d===today) cls+=' today';
       const title=entry?`${formatDateBR(d)}: ${entry.pct}%`:formatDateBR(d);
-      return `<div class="streak-dot ${cls}" title="${title}">${label}</div>`;
+      return `<div class="streak-dot ${cls}" title="${escHtml(title)}">${label}</div>`;
     }).join('')}</div>`;
   container.appendChild(calCard);
 
@@ -1667,17 +1696,20 @@ function renderStats() {
   const blockMap={};
   days.forEach(d=>{
     (history[d].blocks||[]).forEach(b=>{
-      if(!blockMap[b.title]) blockMap[b.title]={done:0,total:0};
-      blockMap[b.title].done+=b.done; blockMap[b.title].total+=b.total;
+      // Bug #11 fix: indexa pelo id para não criar entradas duplicadas ao renomear blocos
+      const key=b.id||b.title;
+      if(!blockMap[key]) blockMap[key]={done:0,total:0,title:b.title};
+      blockMap[key].done+=b.done; blockMap[key].total+=b.total;
+      blockMap[key].title=b.title; // mantém o título mais recente
     });
   });
   const blockCard=document.createElement('div'); blockCard.className='stat-card wide';
   const sorted=Object.entries(blockMap).sort((a,b)=>(b[1].done/b[1].total)-(a[1].done/a[1].total));
   blockCard.innerHTML=`<div class="stat-section-title">Performance por bloco</div>`+
-    sorted.map(([name,d])=>{
+    sorted.map(([,d])=>{
       const pct=d.total>0?Math.round((d.done/d.total)*100):0;
       return `<div class="block-stat-row">
-        <div class="block-stat-name">${name}</div>
+        <div class="block-stat-name">${escHtml(d.title)}</div>
         <div class="block-stat-bar-wrap"><div class="block-stat-bar" style="width:${pct}%"></div></div>
         <div class="block-stat-pct">${pct}%</div>
       </div>`;
@@ -1715,10 +1747,11 @@ function calcBestStreak(sortedDays) {
   if(!sortedDays.length) return 0;
   let best=0, cur=0, prev=null;
   sortedDays.forEach(d=>{
-    if(!prev){ cur=1; }
+    const hasPct=(history[d]?.pct||0)>0;
+    if(!prev){ cur=hasPct?1:0; }
     else {
-      if(nextDay(prev)===d && (history[d]?.pct||0)>0) cur++;
-      else cur=1;
+      if(nextDay(prev)===d&&hasPct) cur++;
+      else cur=hasPct?1:0;
     }
     if(cur>best) best=cur; prev=d;
   });
@@ -1763,14 +1796,17 @@ function renderNotes() {
     <button class="notes-add-btn" id="openNoteDialogBtn" style="background:var(--surface-alt);color:var(--text-secondary)">+ Detalhes</button>`;
   container.appendChild(addBar);
 
-  document.getElementById('quickNoteBtn').addEventListener('click',()=>{
-    const input=document.getElementById('quickNoteInput'), val=input.value.trim();
+  // Bug #10 fix: usa referências locais ao addBar para evitar race condition com getElementById
+  const quickNoteBtn=addBar.querySelector('#quickNoteBtn');
+  const quickNoteInput=addBar.querySelector('#quickNoteInput');
+  quickNoteBtn.addEventListener('click',()=>{
+    const val=quickNoteInput.value.trim();
     if(!val) return;
     notes.unshift({id:genId('n'),type:'note',title:val,body:'',createdAt:Date.now()});
-    input.value=''; saveToLocal(); saveNotesToFirebase(); renderNotes(); showToast('Anotação salva!');
+    quickNoteInput.value=''; saveToLocal(); saveNotesToFirebase(); renderNotes(); showToast('Anotação salva!');
   });
-  document.getElementById('quickNoteInput').addEventListener('keydown',e=>{ if(e.key==='Enter') document.getElementById('quickNoteBtn').click(); });
-  document.getElementById('openNoteDialogBtn').addEventListener('click',()=>{
+  quickNoteInput.addEventListener('keydown',e=>{ if(e.key==='Enter') quickNoteBtn?.click(); });
+  addBar.querySelector('#openNoteDialogBtn').addEventListener('click',()=>{
     document.getElementById('noteTitleInput').value='';
     document.getElementById('noteBodyInput').value='';
     document.getElementById('noteTypeSelect').value='note';
@@ -1794,8 +1830,8 @@ function renderNotes() {
       <div class="note-card-header">
         <div class="note-card-type ${note.type}"></div>
         <div class="note-card-content">
-          <div class="note-card-title">${note.title}</div>
-          ${note.body?`<div class="note-card-body">${note.body}</div>`:''}
+          <div class="note-card-title">${escHtml(note.title)}</div>
+          ${note.body?`<div class="note-card-body">${escHtml(note.body)}</div>`:''}
           <div class="note-card-meta">
             <span style="background:var(--surface-alt);padding:2px 7px;border-radius:99px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;border:1px solid var(--border)">${typeLabel}</span>
             <span>${date}</span>
@@ -1936,10 +1972,11 @@ document.addEventListener('visibilitychange',()=>{
       const db=window.__firebaseDB, ref=window.__firebaseRef;
       window.__firebaseGet(ref(db,FB_PATH_STATE)).then(snap=>{
         const data=snap.val(); if(!data) return;
-        if(data.lastDate!==getSalvadorDate()){
+        // Bug #5 fix: evita reset duplo se checkMidnightReset() já disparou acima
+        if(data.lastDate!==getSalvadorDate()&&!isResettingDay){
           syncTemplatesToCurrentBlocks(); saveHistoryEntry();
           resetDayFromTemplates(); saveState(); renderAll();
-        } else { mergeState(data); saveToLocal(); renderAll(); }
+        } else if(data.lastDate===getSalvadorDate()) { mergeState(data); saveToLocal(); renderAll(); }
       }).catch(()=>{});
     }
   }
