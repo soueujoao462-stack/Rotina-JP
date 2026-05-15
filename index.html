@@ -866,15 +866,28 @@ function initFirebase() {
 
   const db=window.__firebaseDB, ref=window.__firebaseRef, onValue=window.__firebaseOnValue, set=window.__firebaseSet;
 
-  // Bug #14 fix: Firebase pode retornar objeto em vez de array quando índices estão faltando
-  function toArray(data){ if(!data) return []; if(Array.isArray(data)) return data; return Object.values(data); }
+  // Bug crítico — race condition na virada do dia:
+  // O onValue do estado dispara imediatamente (Firebase entrega cache local),
+  // mas os templates ainda estão sendo carregados via get() assíncrono.
+  // Se o reset rodar antes dos templates chegarem, syncTemplatesToCurrentBlocks()
+  // usa o template padrão em memória e sobrescreve todas as edições do usuário.
+  // Fix: usamos uma flag que só libera o reset depois que os templates estiverem prontos.
+  let templatesReady = false;
+  let pendingReset = null; // guarda o snapshot do estado até os templates chegarem
 
-  // Carrega templates
+  // Carrega templates PRIMEIRO e só então libera o listener de estado
   window.__firebaseGet(ref(db, FB_PATH_TEMPLATES)).then(snap=>{
     const data = snap.val();
     const arr = toArray(data);
     if(arr.length) templates = arr;
-  }).catch(()=>{});
+    localStorage.setItem(LS_TEMPLATES, JSON.stringify(templates));
+    templatesReady = true;
+    // Se o onValue já tinha recebido um snapshot com data diferente, processa agora
+    if(pendingReset) {
+      processStateSnapshot(pendingReset);
+      pendingReset = null;
+    }
+  }).catch(()=>{ templatesReady = true; if(pendingReset){ processStateSnapshot(pendingReset); pendingReset=null; } });
 
   // Carrega histórico
   window.__firebaseGet(ref(db, FB_PATH_HISTORY)).then(snap=>{
@@ -891,13 +904,7 @@ function initFirebase() {
     renderNotes();
   }).catch(()=>{});
 
-  // Listener do estado diário
-  firebaseUnsubscribe = onValue(ref(db, FB_PATH_STATE), snap => {
-    // Ignora apenas se este dispositivo acabou de escrever (evita loop).
-    // NAO ignora por isSyncing — isso bloqueava updates vindos de outros dispositivos.
-    if(Date.now()-localWriteTs < 300) return;
-    const data = snap.val();
-    if(!data){ doFirebaseSave(); return; }
+  function processStateSnapshot(data) {
     if(data.lastDate !== getSalvadorDate() && !isResettingDay){
       mergeState(data);
       syncTemplatesToCurrentBlocks();
@@ -908,6 +915,19 @@ function initFirebase() {
     } else {
       mergeState(data); saveToLocal(); renderAll();
     }
+  }
+
+  // Listener do estado diário
+  firebaseUnsubscribe = onValue(ref(db, FB_PATH_STATE), snap => {
+    if(Date.now()-localWriteTs < 300) return;
+    const data = snap.val();
+    if(!data){ doFirebaseSave(); return; }
+    // Se os templates ainda não chegaram e o dia mudou, segura o reset
+    if(!templatesReady && data.lastDate !== getSalvadorDate()){
+      pendingReset = data;
+      return;
+    }
+    processStateSnapshot(data);
   }, err=>{ updateSyncBadge('offline'); showStatusBanner('offline','Erro de conexão. Usando dados locais.'); });
 
   showStatusBanner('online','Sincronizado com o banco de dados.');
@@ -1312,7 +1332,7 @@ function createBlockEl(block) {
   const noteTA=card.querySelector('.note-textarea');
   noteTA.value = block.note||''; // setado via JS para evitar XSS via innerHTML
   noteTA.addEventListener('input',function(){ autoResize(this); const b=state.blocks.find(x=>x.id===block.id); if(b){b.note=this.value;saveState();} });
-  setTimeout(()=>autoResize(noteTA),0);
+  setTimeout(()=>{ if(noteTA.isConnected) autoResize(noteTA); },0);
 
   return card;
 }
@@ -1742,10 +1762,13 @@ function prevDay(dateStr) {
   return `${yy}-${mm}-${dd}`;
 }
 function calcStreak(sortedDays) {
-  if(!sortedDays.length) return 0;
+  if(!sortedDays.length && calcProgress()===0) return 0;
   const today=getSalvadorDate();
   let streak=0, check=today;
   const set=new Set(sortedDays);
+  // Hoje nunca está no histórico (só entra na virada do dia).
+  // Se há progresso hoje, conta como parte da sequência.
+  if(calcProgress()>0){ streak=1; check=prevDay(today); }
   while(set.has(check)&&(history[check]?.pct||0)>0){
     streak++;
     check=prevDay(check);
@@ -1920,7 +1943,8 @@ document.getElementById('btnMinDay').addEventListener('click',()=>{ state.minDay
 document.getElementById('btnExpandAll').addEventListener('click',()=>{
   const visible=state.minDay?state.blocks.filter(b=>b.anchor):state.blocks;
   const allOpen=visible.every(b=>b.open);
-  state.blocks.forEach(b=>b.open=!allOpen); saveState(); renderBlocks();
+  // Bug #18 fix: aplica apenas nos blocos visíveis, não nos ocultos pelo Dia Mínimo
+  visible.forEach(b=>b.open=!allOpen); saveState(); renderBlocks();
 });
 document.getElementById('intentionInput').addEventListener('input',function(){ state.intention=this.value; saveState(); });
 
